@@ -1106,6 +1106,7 @@ async function queryEnvironment(creds, question, emit, workflow) {
     }
     return { dql, recordCount: records.length, supplementary: buildSupplementary(question, dql, records) };
   } catch (err) {
+    if (!dql) return { noDql: true, dql: "", queryError: err.message, supplementary: "" };
     return { dql, queryError: err.message, supplementary: buildSupplementary(question, dql, [], err.message) };
   }
 }
@@ -1178,14 +1179,19 @@ function registerIpc() {
     let data = null;
     if (workflow || loadSettings().dataMode) {
       data = await queryEnvironment(creds, body.text, emit, workflow);
-      body.context = [
-        { type: "supplementary", value: data.supplementary },
-        { type: "instruction", value: workflow?.id === "infra-health"
-          ? "You are Dynatrace Answers. Assess only host CPU and memory using the supplied structured evidence. State the time window, percent units, severity, coverage, missing telemetry, and query failures. Distinguish peaks from sustained load and correlation from cause. Do not invent process-level causes or claim overall infrastructure health. Never include DQL, URLs, links, or instructions to use the Dynatrace UI or contact an administrator."
-          : data.operationalReport ? healthChecks.OPERATIONAL_INSTRUCTION : DATA_MODE_INSTRUCTION },
-        { type: "document-retrieval", value: "dynatrace" },
-      ];
-      emit({ type: "progress", message: "Analyzing results..." });
+      if (data.noDql) {
+        emit({ type: "progress", message: "Searching Dynatrace knowledge base..." });
+        body.context = [{ type: "document-retrieval", value: "dynatrace" }];
+      } else {
+        body.context = [
+          { type: "supplementary", value: data.supplementary },
+          { type: "instruction", value: workflow?.id === "infra-health"
+            ? "You are Dynatrace Answers. Assess only host CPU and memory using the supplied structured evidence. State the time window, percent units, severity, coverage, missing telemetry, and query failures. Distinguish peaks from sustained load and correlation from cause. Do not invent process-level causes or claim overall infrastructure health. Never include DQL, URLs, links, or instructions to use the Dynatrace UI or contact an administrator."
+            : data.operationalReport ? healthChecks.OPERATIONAL_INSTRUCTION : DATA_MODE_INSTRUCTION },
+          { type: "document-retrieval", value: "dynatrace" },
+        ];
+        emit({ type: "progress", message: "Analyzing results..." });
+      }
     }
 
     let answer;

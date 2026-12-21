@@ -401,7 +401,7 @@ Prefer a focused question with a clear scope, symptom, and timeframe. For exampl
 - "What does the current host report show about sustained CPU load versus short spikes?"
 - "Based on the results already collected, what should I include in a help desk handoff?"
 
-The **Data mode** setting determines whether free-text questions collect environment data. When enabled, the app can use AI-generated queries for natural-language requests, subject to available skills, permissions, and supported data. Health-check buttons always collect their dedicated evidence, even when Data mode is off.
+The **Data mode** setting determines whether free-text questions collect environment data. When enabled, the app can use AI-generated queries for natural-language requests, subject to available skills, permissions, and supported data. Recognized installation, deployment, and configuration how-to questions, along with short contextual follow-ups such as "What about Kubernetes?", instead request Dynatrace documentation and preserve navigation instructions and HTTPS links. Recognition is based on the wording of the question; if a how-to question is treated as an environment-data question, rephrase it as a request for installation or configuration steps, or turn Data mode off. Health-check buttons always collect their dedicated evidence, even when Data mode is off.
 
 With Data mode off, a free-text answer is not automatically a fresh environment assessment. Follow-up conversation context is also not proof that measurements were refreshed. For a repeatable built-in check, use its button.
 

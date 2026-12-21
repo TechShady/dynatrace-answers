@@ -8,14 +8,14 @@ const { spawn } = require("node:child_process");
 
 const root = path.resolve(__dirname, "..");
 const pdfPath = path.join(root, "dist", "formatting-check.pdf");
-const context = vm.createContext({ window: {} });
+const context = vm.createContext({ window: {}, URL });
 vm.runInContext(fs.readFileSync(path.join(root, "node_modules/markdown-it/dist/browser/markdown-it.umd.min.js"), "utf8"), context);
 context.window.markdownit = context.markdownit;
 vm.runInContext(fs.readFileSync(path.join(root, "src/renderer/markdown.js"), "utf8"), context);
 const renderMarkdown = context.window.renderMarkdown;
 
 const source = fs.readFileSync(path.join(root, "src/main.js"), "utf8");
-const pdfContext = vm.createContext({ sanitizeHtml: require("sanitize-html") });
+const pdfContext = vm.createContext({ sanitizeHtml: require("sanitize-html"), URL });
 vm.runInContext(source.slice(source.indexOf("function escapePdfHtml("), source.indexOf("function numericMetric(")), pdfContext);
 
 const sessionTable = (count) => "| Session ID | User tag | Frontend | Errors | Activity |\n| --- | --- | --- | --- | --- |\n" +
@@ -48,11 +48,20 @@ async function verifyFormatting() {
     assert.match(html, /<table>/);
     assert.equal((html.match(/<td>/g) || []).length, count * 5);
   }
-  assert.doesNotMatch(renderMarkdown('<script>alert(1)</script> [link](https://example.com) ![image](file:///test.png)'), /<script>|<a |<img |https:\/\//);
+  const guidance = renderMarkdown('<script>alert(1)</script> [documentation](https://docs.example.com/install) ![image](file:///test.png)');
+  assert.match(guidance, /<a href="https:\/\/docs\.example\.com\/install" target="_blank" rel="noopener noreferrer">documentation<\/a>/);
+  assert.doesNotMatch(guidance, /<script>|<img /);
+  assert.match(renderMarkdown("See https://docs.example.com/install"), /https:\/\/docs\.example\.com\/install/);
+  for (const url of ["javascript:alert(1)", "file:///test", "http://example.com", "https://user:password@example.com"]) {
+    assert.doesNotMatch(renderMarkdown(`[unsafe](${url})`), /<a /);
+  }
   const sanitized = pdfContext.buildPdfHtml([{ role: "assistant", html: '<details><summary>Additional analysis</summary><p>Preserved analysis</p></details><script>alert(1)</script><img src="https://example.com"><button onclick="alert(1)">Session</button>' }]);
   assert.match(sanitized, /<h4>Additional analysis<\/h4>/);
   assert.match(sanitized, /Preserved analysis/);
   assert.doesNotMatch(sanitized, /<script|<img|onclick|<details/);
+  const links = pdfContext.buildPdfHtml([{ role: "assistant", html: '<a href="https://docs.example.com/install">Guide</a> <a href="javascript:alert(1)">Unsafe</a> <a href="https://user:password@example.com">Credentials</a>' }]);
+  assert.match(links, /<a href="https:\/\/docs\.example\.com\/install">Guide<\/a>/);
+  assert.doesNotMatch(links, /href="(?:javascript:|https:\/\/user:)/);
 
   const environment = { ...process.env };
   delete environment.ELECTRON_RUN_AS_NODE;

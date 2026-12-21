@@ -242,6 +242,10 @@ body {
   margin-bottom: 0;
 }
 
+.msg-ai a {
+  color: #a9c5ff;
+}
+
 .msg-ai h1,
 .msg-ai h2,
 .msg-ai h3 {

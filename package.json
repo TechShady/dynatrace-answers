@@ -1,7 +1,7 @@
 {
   "name": "dynatrace-answers",
   "productName": "Dynatrace Answers",
-  "version": "1.3.6",
+  "version": "1.3.7",
   "description": "Operational insights for every team, powered by Dynatrace Intelligence",
   "main": "src/main.js",
   "author": "Dynatrace Answers",
@@ -9,7 +9,7 @@
   "private": true,
   "scripts": {
     "start": "electron .",
-    "test": "node test/help.cjs && node test/checks.cjs && node test/infra.cjs && node test/formatting.cjs",
+    "test": "node test/help.cjs && node test/checks.cjs && node test/infra.cjs && node test/guidance.cjs && node test/formatting.cjs",
     "dist": "electron-builder --win nsis --publish never",
     "dist:mac": "electron-builder --mac dmg --publish never"
   },

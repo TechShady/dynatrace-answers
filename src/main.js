@@ -1,6 +1,6 @@
 "use strict";
 
-const { app, BrowserWindow, dialog, ipcMain, safeStorage, Menu } = require("electron");
+const { app, BrowserWindow, dialog, ipcMain, safeStorage, Menu, shell } = require("electron");
 const path = require("node:path");
 const fs = require("node:fs");
 const sanitizeHtml = require("sanitize-html");
@@ -15,6 +15,10 @@ const QUERY_MAX_RECORDS = 200;
 const QUERY_POLL_LIMIT = 20;
 const DEFAULT_TIMEFRAME_MS = 24 * 60 * 60 * 1000;
 const SUPPLEMENTARY_MAX_CHARS = 15000;
+const GUIDANCE_INSTRUCTION =
+  "Answer the user's how-to question using the retrieved Dynatrace documentation. Give practical numbered steps, " +
+  "including relevant prerequisites, Dynatrace UI navigation, and how to verify the result when documented. " +
+  "If the steps depend on the platform, explain the common options and ask which platform applies. Do not invent commands or settings.";
 const FRONTEND_HEALTH_METRICS_DQL =
   "timeseries errors = sum(dt.frontend.error.count, scalar: true), " +
   "requests = sum(dt.frontend.request.count, scalar: true), " +
@@ -372,9 +376,23 @@ function buildPdfHtml(messages) {
     const role = message.role === "assistant" ? "Dynatrace Answers" : message.role === "error" ? "Error" : "User";
     const timestamp = message.timestamp ? new Date(message.timestamp).toLocaleString() : "";
     const content = message.html ? sanitizeHtml(message.html, {
-      allowedTags: ["section", "div", "p", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", "strong", "em", "span", "code", "pre", "blockquote", "table", "thead", "tbody", "tr", "th", "td", "hr", "br"],
-      allowedAttributes: {},
-      transformTags: { button: "span", summary: "h4" },
+      allowedTags: ["section", "div", "p", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", "strong", "em", "span", "code", "pre", "blockquote", "table", "thead", "tbody", "tr", "th", "td", "hr", "br", "a"],
+      allowedAttributes: { a: ["href"] },
+      transformTags: {
+        button: "span",
+        summary: "h4",
+        a: (_tagName, attributes) => {
+          try {
+            const target = new URL(attributes.href);
+            if (target.protocol === "https:" && !target.username && !target.password) {
+              return { tagName: "a", attribs: { href: target.href } };
+            }
+          } catch {
+            // Invalid links are rendered as plain text in the export.
+          }
+          return { tagName: "span", attribs: {} };
+        },
+      },
     }) : `<pre>${escapePdfHtml(message.text)}</pre>`;
     return `<article><header><strong>${role}</strong><time>${escapePdfHtml(timestamp)}</time></header>${content}</article>`;
   }).join("");
@@ -1111,6 +1129,17 @@ async function queryEnvironment(creds, question, emit, workflow) {
   }
 }
 
+function isGuidanceQuestion(text) {
+  const action = /\b(?:deploy(?:ment)?|install(?:ation)?|set\s*up|setup|configure|configuration|upgrade|update|uninstall|enable|disable|integrate|integration|migrate|migration)\b/i;
+  const howTo = /^(?:please\s+)?(?:how\s+(?:do|can|should|to|would)\b|what (?:are|is) the (?:steps|process|procedure|way)\b|(?:give|show|provide|tell)\b.{0,80}\b(?:how to|steps|instructions|guide|documentation)\b|(?:steps|instructions|guide|documentation)\b|(?:deploy|install|set\s*up|configure|upgrade|update|uninstall|enable|disable|integrate|migrate)\b)/i;
+  return howTo.test(text.trim()) && action.test(text);
+}
+
+function isGuidanceFollowUp(text) {
+  return /^(?:and\s+)?(?:what about|how about|what if|on|for)\b/i.test(text.trim()) &&
+    !/\b(?:current|currently|recent|last|today|yesterday|health|status|metrics?|errors?|failures?|latency|problems?|incidents?|events?|counts?|how many)\b/i.test(text);
+}
+
 function registerIpc() {
   ipcMain.handle("settings:get", () => publicSettings(loadSettings()));
 
@@ -1177,7 +1206,15 @@ function registerIpc() {
     if (request.state) body.state = request.state;
 
     let data = null;
-    if (workflow || loadSettings().dataMode) {
+    const guidance = !workflow && (isGuidanceQuestion(body.text) ||
+      (Boolean(request.state) && request.previousAnswerMode === "guidance" && isGuidanceFollowUp(body.text)));
+    if (guidance) {
+      emit({ type: "progress", message: "Searching Dynatrace knowledge base..." });
+      body.context = [
+        { type: "document-retrieval", value: "dynatrace" },
+        { type: "instruction", value: GUIDANCE_INSTRUCTION },
+      ];
+    } else if (workflow || loadSettings().dataMode) {
       data = await queryEnvironment(creds, body.text, emit, workflow);
       if (data.noDql) {
         emit({ type: "progress", message: "Searching Dynatrace knowledge base..." });
@@ -1193,6 +1230,8 @@ function registerIpc() {
         emit({ type: "progress", message: "Analyzing results..." });
       }
     }
+    const answerMode = guidance || (!workflow && (!data || data.noDql)) ? "guidance" : "data";
+    emit({ type: "answer-mode", mode: answerMode });
 
     let answer;
     try {
@@ -1223,7 +1262,7 @@ function registerIpc() {
     }
     return {
       ...answer,
-      sources: [],
+      answerMode,
       ...(data?.sessionReport ? { sessionReport: data.sessionReport } : {}),
       ...(data?.infraReport ? { infraReport: data.infraReport } : {}),
       ...(data?.operationalReport ? { operationalReport: data.operationalReport } : {}),
@@ -1289,7 +1328,17 @@ function createWindow() {
     },
   });
   mainWindow.loadFile(path.join(__dirname, "renderer", "index.html"));
-  mainWindow.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    try {
+      const target = new URL(url);
+      if (target.protocol === "https:" && !target.username && !target.password) {
+        shell.openExternal(target.href).catch((error) => console.error("Could not open link:", error.message));
+      }
+    } catch (error) {
+      console.error("Could not open link:", error.message);
+    }
+    return { action: "deny" };
+  });
   mainWindow.webContents.on("will-navigate", (e) => e.preventDefault());
   mainWindow.on("closed", () => {
     mainWindow = null;

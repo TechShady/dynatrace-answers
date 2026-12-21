@@ -51,6 +51,7 @@ const els = {
 
 let settings = { tenantUrl: "", hasToken: false };
 let conversationState = null;
+let conversationAnswerMode = null;
 let busy = false;
 let activeRequest = null;
 let activeWorkflow = null;
@@ -139,7 +140,8 @@ function addMessage(kind, content) {
   return div;
 }
 
-function sanitizeAnswer(text) {
+function sanitizeAnswer(text, preserveDirections = false) {
+  if (preserveDirections) return String(text || "").trim();
   const cleaned = String(text || "")
     .replace(/If you want help with creating DQL queries,\s*ask your admin to enable Agentic AI\.?/gi, "")
     .replace(/\n{3,}/g, "\n\n");
@@ -667,7 +669,7 @@ function renderAnswer(div, result) {
     div.appendChild(additional);
   } else {
     const narrative = document.createElement("div");
-    narrative.innerHTML = window.renderMarkdown(sanitizeAnswer(result.text) || "_No answer returned._");
+    narrative.innerHTML = window.renderMarkdown(sanitizeAnswer(result.text, result.answerMode === "guidance") || "_No answer returned._");
     colorizeRenderedTables(narrative);
     div.appendChild(narrative);
   }
@@ -683,6 +685,36 @@ function renderAnswer(div, result) {
     div.appendChild(box);
   }
 
+  if (result.answerMode === "guidance" && Array.isArray(result.sources)) {
+    const links = result.sources.map((source) => {
+      const url = typeof source === "string" ? source : source?.url;
+      try {
+        const target = new URL(url);
+        if (target.protocol !== "https:" || target.username || target.password) return null;
+        return { url: target.href, title: typeof source?.title === "string" ? source.title : target.href };
+      } catch {
+        return null;
+      }
+    }).filter(Boolean);
+    if (links.length) {
+      const section = document.createElement("section");
+      const heading = document.createElement("h4");
+      heading.textContent = "Sources";
+      const list = document.createElement("ul");
+      links.forEach(({ url, title }) => {
+        const item = document.createElement("li");
+        const link = document.createElement("a");
+        link.href = url;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        link.textContent = title;
+        item.appendChild(link);
+        list.appendChild(item);
+      });
+      section.append(heading, list);
+      div.appendChild(section);
+    }
+  }
 }
 
 async function sendPrompt(text, workflow = null, displayText = text) {
@@ -699,11 +731,12 @@ async function sendPrompt(text, workflow = null, displayText = text) {
   setBusy(true);
 
   const requestId = crypto.randomUUID();
-  activeRequest = { id: requestId, div: aiDiv, text: "" };
+  activeRequest = { id: requestId, div: aiDiv, text: "", answerMode: "data" };
 
   try {
-    const result = await api.send({ requestId, text: prompt, state: workflow ? null : conversationState, workflow });
+    const result = await api.send({ requestId, text: prompt, state: workflow ? null : conversationState, previousAnswerMode: workflow ? null : conversationAnswerMode, workflow });
     conversationState = result.state || conversationState;
+    conversationAnswerMode = result.state ? result.answerMode : null;
     renderAnswer(aiDiv, result);
     setStatus("ok", "Connected");
   } catch (err) {
@@ -720,7 +753,9 @@ async function sendPrompt(text, workflow = null, displayText = text) {
 
 api.onChatEvent((evt) => {
   if (!activeRequest || evt.requestId !== activeRequest.id) return;
-  if (evt.type === "progress" && !activeRequest.text) {
+  if (evt.type === "answer-mode") {
+    activeRequest.answerMode = evt.mode;
+  } else if (evt.type === "progress" && !activeRequest.text) {
     activeRequest.div.innerHTML = "";
     const span = document.createElement("span");
     span.className = "progress";
@@ -728,7 +763,7 @@ api.onChatEvent((evt) => {
     activeRequest.div.appendChild(span);
   } else if (evt.type === "tokens") {
     activeRequest.text += evt.text;
-    activeRequest.div.innerHTML = window.renderMarkdown(sanitizeAnswer(activeRequest.text));
+    activeRequest.div.innerHTML = window.renderMarkdown(sanitizeAnswer(activeRequest.text, activeRequest.answerMode === "guidance"));
   }
   scrollToBottom();
 });
@@ -977,6 +1012,7 @@ function closeWorkflow() {
 
 function newChat() {
   conversationState = null;
+  conversationAnswerMode = null;
   els.messages.querySelectorAll(".msg").forEach((m) => m.remove());
   els.emptyState.classList.remove("hidden");
   updateExportButton();

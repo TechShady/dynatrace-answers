@@ -118,12 +118,13 @@ function loadSettings() {
       tenantUrl: typeof raw.tenantUrl === "string" ? raw.tenantUrl : "",
       tokenEnc: typeof raw.tokenEnc === "string" ? raw.tokenEnc : "",
       dataMode: raw.dataMode !== false,
+      autoSnapshot: raw.autoSnapshot !== false,
       buttons: normalizeButtons(raw.buttons),
       definitions: raw.definitions || { applications: [], transactions: [] },
       thresholds: normalizeThresholds(raw.thresholds),
     };
   } catch {
-    return { tenantUrl: "", tokenEnc: "", dataMode: true, buttons: normalizeButtons(), thresholds: normalizeThresholds() };
+    return { tenantUrl: "", tokenEnc: "", dataMode: true, autoSnapshot: true, buttons: normalizeButtons(), thresholds: normalizeThresholds() };
   }
 }
 
@@ -154,6 +155,7 @@ function publicSettings(settings) {
     tenantUrl: settings.tenantUrl,
     hasToken: Boolean(settings.tokenEnc),
     dataMode: settings.dataMode,
+    autoSnapshot: settings.autoSnapshot !== false,
     buttons: normalizeButtons(settings.buttons),
     definitions: settings.definitions || { applications: [], transactions: [] },
     thresholds: normalizeThresholds(settings.thresholds),
@@ -1164,6 +1166,7 @@ function registerIpc() {
       tenantUrl: normalizeTenantUrl(input?.tenantUrl),
       tokenEnc: token ? encryptToken(token) : current.tokenEnc,
       dataMode: input?.dataMode !== false,
+      autoSnapshot: input?.autoSnapshot !== false,
       buttons: normalizeButtons(input?.buttons ?? current.buttons),
       definitions: healthChecks.normalizeDefinitions(input?.definitions ?? current.definitions),
       thresholds: normalizeThresholds(input?.thresholds ?? current.thresholds),

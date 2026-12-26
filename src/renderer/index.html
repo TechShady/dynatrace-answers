@@ -32,6 +32,11 @@
         </div>
       </section>
 
+      <div id="refreshBar" class="refresh-bar hidden" aria-live="polite">
+        <span class="refresh-countdown"></span>
+        <button id="cancelRefreshBtn" type="button" class="btn btn-ghost">Stop auto-refresh</button>
+      </div>
+
       <section class="composer-area">
         <div id="promptBar" class="prompt-bar" aria-label="Health checks"></div>
         <form id="composer" class="composer">
@@ -187,6 +192,11 @@
               Free-text questions use environment data when this is enabled. Health check buttons always run a query,
               even when this option is off. Query results are sent to Dynatrace Intelligence and may contain sensitive values.
             </p>
+            <label class="toggle">
+              <input id="autoSnapshot" type="checkbox" />
+              <span>Show health snapshot on startup</span>
+            </label>
+            <p class="muted small">Run Overall health automatically each time the app opens.</p>
           </section>
 
           <section class="settings-section">

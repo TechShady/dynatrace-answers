@@ -69,6 +69,11 @@ let guideLoading = false;
 let tooltipButton = null;
 let tooltipOriginalTitle = null;
 let tooltipOriginalDescription = null;
+let lastRerun = null;
+let autoRefreshEnabled = false;
+let refreshTimerId = null;
+let refreshIntervalId = null;
+let refreshSecondsLeft = 0;
 
 const FRONTEND_ACTIONS = [
   { id: "infra-health", label: "Infra Health", category: "Infrastructure", inputLabel: "Hosts", placeholder: "Search hosts..." },
@@ -183,6 +188,268 @@ function formatSessionTime(value) {
   return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString();
 }
 
+function relativeTime(value) {
+  if (!value) return "";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  const ms = Date.now() - date.getTime();
+  const mins = Math.round(ms / 60000);
+  if (mins < 1) return "just now";
+  if (mins < 60) return `${mins} min ago`;
+  const hrs = Math.floor(ms / 3600000);
+  const remMins = Math.round((ms % 3600000) / 60000);
+  if (hrs < 24) return remMins ? `${hrs} hr ${remMins} min ago` : `${hrs} hr ago`;
+  const days = Math.floor(ms / 86400000);
+  return `${days} day${days === 1 ? "" : "s"} ago`;
+}
+
+function formatTimestamp(value) {
+  if (!value) return "Not available";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return String(value);
+  const rel = relativeTime(value);
+  return rel ? `${date.toLocaleString()} (${rel})` : date.toLocaleString();
+}
+
+function incidentDuration(earliestMs) {
+  const ms = Date.now() - earliestMs;
+  const hrs = Math.floor(ms / 3600000);
+  const mins = Math.round((ms % 3600000) / 60000);
+  if (hrs > 0) return mins > 0 ? `${hrs} hr ${mins} min` : `${hrs} hr`;
+  return `${mins < 1 ? "<1" : mins} min`;
+}
+
+function formatCountdown(seconds) {
+  const m = Math.floor(seconds / 60);
+  const s = seconds % 60;
+  return `${m}:${s.toString().padStart(2, "0")}`;
+}
+
+function clearAutoRefresh() {
+  autoRefreshEnabled = false;
+  clearTimeout(refreshTimerId);
+  clearInterval(refreshIntervalId);
+  refreshTimerId = null;
+  refreshIntervalId = null;
+  refreshSecondsLeft = 0;
+  document.querySelectorAll(".auto-refresh-toggle").forEach((btn) => {
+    btn.textContent = "Auto-refresh: Off";
+    btn.classList.remove("refresh-active");
+  });
+  const bar = $("refreshBar");
+  if (bar) bar.classList.add("hidden");
+}
+
+function startAutoRefreshTimer() {
+  clearTimeout(refreshTimerId);
+  clearInterval(refreshIntervalId);
+  refreshSecondsLeft = 300;
+  const bar = $("refreshBar");
+  const countdown = bar?.querySelector(".refresh-countdown");
+  const update = () => {
+    if (countdown) countdown.textContent = `Auto-refresh on — next check in ${formatCountdown(refreshSecondsLeft)}`;
+  };
+  update();
+  if (bar) bar.classList.remove("hidden");
+  refreshIntervalId = setInterval(() => {
+    refreshSecondsLeft = Math.max(0, refreshSecondsLeft - 1);
+    update();
+  }, 1000);
+  refreshTimerId = setTimeout(() => {
+    clearInterval(refreshIntervalId);
+    if (autoRefreshEnabled && lastRerun && !busy) {
+      sendPrompt(lastRerun.text, lastRerun.workflow, lastRerun.displayText);
+    }
+  }, 300000);
+}
+
+function toggleAutoRefresh() {
+  if (autoRefreshEnabled) {
+    clearAutoRefresh();
+  } else {
+    autoRefreshEnabled = true;
+    startAutoRefreshTimer();
+    document.querySelectorAll(".auto-refresh-toggle").forEach((btn) => {
+      btn.textContent = "Auto-refresh: On";
+      btn.classList.add("refresh-active");
+    });
+  }
+}
+
+function renderRefreshControls(container) {
+  if (!lastRerun) return;
+  const row = document.createElement("div");
+  row.className = "report-rerun-row";
+  const rerunBtn = document.createElement("button");
+  rerunBtn.type = "button";
+  rerunBtn.className = "btn btn-ghost";
+  rerunBtn.textContent = "Re-run this check";
+  rerunBtn.addEventListener("click", () => {
+    if (!busy && lastRerun) sendPrompt(lastRerun.text, lastRerun.workflow, lastRerun.displayText);
+  });
+  const autoBtn = document.createElement("button");
+  autoBtn.type = "button";
+  autoBtn.className = "btn btn-ghost auto-refresh-toggle";
+  if (autoRefreshEnabled) autoBtn.classList.add("refresh-active");
+  autoBtn.textContent = autoRefreshEnabled ? "Auto-refresh: On" : "Auto-refresh: Off";
+  autoBtn.addEventListener("click", toggleAutoRefresh);
+  row.append(rerunBtn, autoBtn);
+  container.appendChild(row);
+  if (autoRefreshEnabled) startAutoRefreshTimer();
+}
+
+function addCopyButton(buildText) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "btn btn-ghost copy-ticket-btn";
+  btn.textContent = "Copy for ticket";
+  btn.addEventListener("click", async () => {
+    const text = buildText();
+    let copied = false;
+    try {
+      await navigator.clipboard.writeText(text);
+      copied = true;
+    } catch {
+      const textarea = document.createElement("textarea");
+      textarea.value = text;
+      textarea.style.cssText = "position:fixed;left:-9999px;top:-9999px";
+      document.body.appendChild(textarea);
+      textarea.select();
+      try { copied = document.execCommand("copy"); } catch { copied = false; }
+      document.body.removeChild(textarea);
+    }
+    if (copied) {
+      btn.textContent = "Copied!";
+      btn.classList.add("ok-state");
+      setTimeout(() => { btn.textContent = "Copy for ticket"; btn.classList.remove("ok-state"); }, 2000);
+    }
+  });
+  return btn;
+}
+
+function buildOperationalTicketText(report) {
+  const lines = [`[${report.status}] ${report.title} — ${report.scope}`, `Checked: ${new Date(report.generatedAt).toLocaleString()}`, ""];
+  const activeIncidents = (report.problems || []).filter((p) => p["event.status"] === "ACTIVE");
+  const activeStarts = activeIncidents.map((p) => new Date(p["event.start"]).getTime()).filter(Number.isFinite);
+  lines.push(`Status: ${report.status}${report.coverageIncomplete ? " (coverage may be incomplete)" : ""}`);
+  lines.push(`Scope: ${report.scope}`);
+  if (activeStarts.length) {
+    const earliest = Math.min(...activeStarts);
+    lines.push(`Earliest active incident: ${new Date(earliest).toLocaleString()} (active for ${incidentDuration(earliest)})`);
+  }
+  lines.push(`Trend: ${report.trend}`);
+  lines.push(`Next action: ${report.nextAction}`);
+  if (report.impact) {
+    const errorSessions = Math.round(Number(report.impact.error_sessions) || 0);
+    const totalSessions = Math.round(Number(report.impact.observed_sessions) || 0);
+    if (totalSessions > 0) lines.push(`Sessions observed: ${totalSessions.toLocaleString()}`);
+    if (errorSessions > 0) lines.push(`Sessions with errors: ${errorSessions.toLocaleString()}`);
+  }
+  if (activeIncidents.length) {
+    lines.push("", `Active incidents (${activeIncidents.length}):`);
+    activeIncidents.slice(0, 5).forEach((p) => lines.push(`  · ${p.display_id}: ${p["event.name"]} (since ${new Date(p["event.start"]).toLocaleString()})`));
+  }
+  const critical = (report.services || []).filter((s) => s.status === "Critical");
+  if (critical.length) {
+    lines.push("", `Critical services (${critical.length}):`);
+    critical.slice(0, 5).forEach((s) => lines.push(`  · ${s.name}: error rate ${s.errorRate != null ? s.errorRate.toFixed(1) + "%" : "unknown"}, response ${s.responseMs != null ? s.responseMs.toFixed(0) + " ms" : "unknown"}`));
+  }
+  lines.push("", "Generated by Dynatrace Answers.");
+  return lines.join("\n");
+}
+
+function buildInfraTicketText(report) {
+  const scope = Array.isArray(report.scope) ? `${report.scope.length} selected host(s)` : "All hosts";
+  const lines = [`[Infrastructure Health] ${scope}`, `Checked: ${new Date(report.generatedAt).toLocaleString()}`, ""];
+  lines.push(`Hosts with issues: ${report.issueHostCount} of ${report.hostCount}`);
+  if (report.topCpu.length) {
+    lines.push("", "Top CPU hosts:");
+    report.topCpu.slice(0, 5).forEach((h) => lines.push(`  · ${h.name}: avg ${h.average != null ? h.average.toFixed(1) + "%" : "n/a"}, peak ${h.peak != null ? h.peak.toFixed(1) + "%" : "n/a"} — ${h.status}`));
+  }
+  if (report.topMemory.length) {
+    lines.push("", "Top Memory hosts:");
+    report.topMemory.slice(0, 5).forEach((h) => lines.push(`  · ${h.name}: avg ${h.average != null ? h.average.toFixed(1) + "%" : "n/a"}, peak ${h.peak != null ? h.peak.toFixed(1) + "%" : "n/a"} — ${h.status}`));
+  }
+  lines.push("", "Generated by Dynatrace Answers.");
+  return lines.join("\n");
+}
+
+function buildSessionTicketText(report) {
+  const summary = report.summary || {};
+  const lines = ["[Session Health]", `Checked: ${new Date().toLocaleString()}`, ""];
+  if (summary.requested_user_identifier) lines.push(`User: ${summary.requested_user_identifier}`);
+  if (summary.requested_session_id) lines.push(`Session ID: ${summary.requested_session_id}`);
+  lines.push(`Sessions found: ${summary.sessions_returned ?? 0}`);
+  lines.push(`Sessions with errors: ${summary.sessions_with_errors ?? 0}`);
+  lines.push(`Total session errors: ${summary.total_session_errors ?? 0}`);
+  const newest = report.mostRecentSession;
+  if (newest) {
+    lines.push("", "Most recent session:");
+    lines.push(`  Started: ${newest.start_time ? new Date(newest.start_time).toLocaleString() : "Unknown"}`);
+    if (newest.error_count != null) lines.push(`  Errors: ${newest.error_count}`);
+    if (newest.navigation_count != null) lines.push(`  Navigations: ${newest.navigation_count}`);
+  }
+  lines.push("", "Generated by Dynatrace Answers.");
+  return lines.join("\n");
+}
+
+function renderStatBanner(section, report) {
+  const stats = [];
+  const activeIncidents = (report.problems || []).filter((p) => p["event.status"] === "ACTIVE");
+  if (activeIncidents.length > 0) {
+    stats.push({ value: String(activeIncidents.length), label: `Active incident${activeIncidents.length === 1 ? "" : "s"}`, level: "crit" });
+  }
+  if (report.impact) {
+    const errorSessions = Math.round(Number(report.impact.error_sessions) || 0);
+    const totalSessions = Math.round(Number(report.impact.observed_sessions) || 0);
+    if (totalSessions > 0) stats.push({ value: totalSessions.toLocaleString(), label: "Sessions observed", level: "neutral" });
+    if (errorSessions > 0) stats.push({ value: errorSessions.toLocaleString(), label: "Sessions with errors", level: "warn" });
+  }
+  if (stats.length === 0) return;
+  const banner = document.createElement("div");
+  banner.className = "report-stat-banner";
+  for (const { value, label, level } of stats) {
+    const tile = document.createElement("div");
+    tile.className = "report-stat-tile";
+    const num = document.createElement("span");
+    num.className = `stat-value${level === "crit" ? " metric-crit" : level === "warn" ? " metric-warn" : ""}`;
+    num.textContent = value;
+    const lbl = document.createElement("span");
+    lbl.className = "stat-label";
+    lbl.textContent = label;
+    tile.append(num, lbl);
+    banner.appendChild(tile);
+  }
+  section.appendChild(banner);
+}
+
+function renderCallerScript(section, report) {
+  const scope = report.scope === "Monitored environment" ? "the monitored environment" : report.scope;
+  const activeCount = (report.problems || []).filter((p) => p["event.status"] === "ACTIVE").length;
+  const errorSessions = report.impact ? Math.round(Number(report.impact.error_sessions) || 0) : 0;
+  let script;
+  if (report.status === "Critical") {
+    const userNote = errorSessions > 0 ? ` About ${errorSessions.toLocaleString()} user sessions have been impacted.` : "";
+    script = `We are currently experiencing a critical issue affecting ${scope}.${userNote} Our technical team has been alerted and is investigating. Please collect the caller's name, contact information, and a description of their experience.`;
+  } else if (report.status === "Needs attention") {
+    const incidentNote = activeCount > 0 ? ` There ${activeCount === 1 ? "is" : "are"} ${activeCount} active incident${activeCount === 1 ? "" : "s"} recorded.` : "";
+    script = `Monitoring is showing concerns for ${scope} that our team is reviewing.${incidentNote} If the caller is experiencing problems, ask them to describe the issue and collect their contact details so we can follow up.`;
+  } else if (report.status === "No issues in observed checks") {
+    script = `Current monitoring shows no active problems for ${scope}. If the caller is still experiencing issues, ask them to describe exactly what they see and which application they are using, then escalate with those details for further investigation.`;
+  } else {
+    script = `We were unable to fully confirm the status of ${scope} from available monitoring — this does not confirm the system is healthy. Please collect the caller's details and escalate so the technical team can investigate directly.`;
+  }
+  const box = document.createElement("div");
+  box.className = "caller-script";
+  const label = document.createElement("p");
+  label.className = "caller-script-label";
+  label.textContent = "What to tell the caller";
+  const text = document.createElement("p");
+  text.textContent = script;
+  box.append(label, text);
+  section.appendChild(box);
+}
+
 function openSessionAnalysis(sessionId, userIdentifier) {
   const action = FRONTEND_ACTIONS.find((item) => item.id === "session-health");
   if (!action || !sessionId) return;
@@ -253,7 +520,7 @@ function renderSessionReport(container, report) {
     idItem.append(idLabel, createSessionIdButton(newest.session_id, newest.user_identifier || summary.requested_user_identifier));
     deepDive.appendChild(idItem);
     appendSessionMetric(deepDive, "User tag", newest.user_identifier || summary.requested_user_identifier);
-    appendSessionMetric(deepDive, "Started", formatSessionTime(newest.start_time));
+    appendSessionMetric(deepDive, "Started", formatTimestamp(newest.start_time));
     appendSessionMetric(deepDive, "Frontend", Array.isArray(newest.frontend_names) ? newest.frontend_names.join(", ") : newest.frontend_names);
     appendSessionMetric(deepDive, "Errors", newest.error_count);
     appendSessionMetric(deepDive, "Navigations", newest.navigation_count);
@@ -295,7 +562,7 @@ function renderSessionReport(container, report) {
       idCell.appendChild(createSessionIdButton(session.session_id, session.user_identifier || summary.requested_user_identifier));
       row.appendChild(idCell);
       const frontend = Array.isArray(session.frontend_names) ? session.frontend_names.join(", ") : session.frontend_names;
-      [session.user_identifier || summary.requested_user_identifier, formatSessionTime(session.start_time), frontend, session.error_count, session.navigation_count, session.user_action_count, session.request_count].forEach((value) => {
+      [session.user_identifier || summary.requested_user_identifier, formatTimestamp(session.start_time), frontend, session.error_count, session.navigation_count, session.user_action_count, session.request_count].forEach((value) => {
         const cell = document.createElement("td");
         cell.textContent = value === null || value === undefined || value === "" ? "-" : String(value);
         row.appendChild(cell);
@@ -307,6 +574,10 @@ function renderSessionReport(container, report) {
     section.appendChild(tableWrap);
   }
 
+  const sessionActions = document.createElement("div");
+  sessionActions.className = "report-actions";
+  sessionActions.appendChild(addCopyButton(() => buildSessionTicketText(report)));
+  section.appendChild(sessionActions);
   container.appendChild(section);
 }
 
@@ -523,6 +794,10 @@ function renderInfraReport(container, report) {
       appendInfraTable(section, "Five-Minute Readings", ["Bucket start", "CPU avg", "Memory avg"], Array.from({ length: samples }, (_, index) => [Number.isFinite(start) ? formatSessionTime(start + index * 300000) : `Bucket ${index + 1}`, coloredPercent(cpu?.samples[index], t.cpu.warn, t.cpu.crit), coloredPercent(memory?.samples[index], t.memory.warn, t.memory.crit)]));
     }
   }
+  const infraActions = document.createElement("div");
+  infraActions.className = "report-actions";
+  infraActions.appendChild(addCopyButton(() => buildInfraTicketText(report)));
+  section.appendChild(infraActions);
   container.appendChild(section);
 }
 
@@ -535,13 +810,15 @@ function renderOperationalReport(container, report) {
   status.className = `operational-status ${report.status === "Critical" ? "error-text" : report.status === "Needs attention" ? "warn-text" : ""}`;
   status.textContent = `Status: ${report.status}${report.coverageIncomplete ? " (coverage incomplete)" : ""}`;
   section.append(heading, status);
+  renderStatBanner(section, report);
+  renderCallerScript(section, report);
   const overview = document.createElement("dl");
   overview.className = "operational-overview";
   const activeStarts = (report.problems || []).filter((problem) => problem["event.status"] === "ACTIVE")
     .map((problem) => new Date(problem["event.start"]).getTime()).filter(Number.isFinite);
   const fields = [
     ["What's affected", report.scope],
-    ["Since when", activeStarts.length ? `Earliest recorded active incident: ${formatSessionTime(Math.min(...activeStarts))}` : "Onset not established from the collected evidence"],
+    ["Since when", activeStarts.length ? `Earliest recorded active incident: ${formatTimestamp(Math.min(...activeStarts))} — active for ${incidentDuration(Math.min(...activeStarts))}` : "Onset not established from the collected evidence"],
     ["Better or worse", report.trend],
     ["Next action", report.nextAction],
     ["Evidence coverage", `${report.sources.filter((source) => source.status === "Available").length}/${report.sources.length} sources returned records; ${report.window}. Checked ${formatSessionTime(report.generatedAt)}.`],
@@ -647,6 +924,7 @@ function renderOperationalReport(container, report) {
     button.addEventListener("click", () => sendPrompt(action.label, { id, value: report.scope === "Monitored environment" ? "" : report.scope }, `${action.label}: ${report.scope}`));
     followups.appendChild(button);
   });
+  followups.appendChild(addCopyButton(() => buildOperationalTicketText(report)));
   section.appendChild(followups);
   colorizeRenderedTables(section);
   container.appendChild(section);
@@ -658,6 +936,7 @@ function renderAnswer(div, result) {
     if (result.operationalReport) renderOperationalReport(div, result.operationalReport);
     else if (result.infraReport) renderInfraReport(div, result.infraReport);
     else renderSessionReport(div, result.sessionReport);
+    renderRefreshControls(div);
     const additional = document.createElement("details");
     additional.className = "assistant-commentary";
     const summary = document.createElement("summary");
@@ -729,6 +1008,7 @@ async function sendPrompt(text, workflow = null, displayText = text) {
   const aiDiv = addMessage("ai");
   aiDiv.innerHTML = '<span class="progress">Thinking...</span>';
   setBusy(true);
+  if (workflow) lastRerun = { text, workflow, displayText };
 
   const requestId = crypto.randomUUID();
   activeRequest = { id: requestId, div: aiDiv, text: "", answerMode: "data" };
@@ -1011,6 +1291,8 @@ function closeWorkflow() {
 }
 
 function newChat() {
+  clearAutoRefresh();
+  lastRerun = null;
   conversationState = null;
   conversationAnswerMode = null;
   els.messages.querySelectorAll(".msg").forEach((m) => m.remove());
@@ -1057,6 +1339,7 @@ function openSettings() {
   els.testResult.className = "muted";
   els.saveError.textContent = "";
   els.dataMode.checked = settings.dataMode !== false;
+  $("autoSnapshot").checked = settings.autoSnapshot !== false;
   const buttonSettings = $("buttonSettings");
   buttonSettings.replaceChildren();
   FRONTEND_ACTIONS.forEach((action) => {
@@ -1280,6 +1563,7 @@ async function saveSettings() {
         tenantUrl: els.tenantUrl.value,
         token: els.token.value,
         dataMode: els.dataMode.checked,
+        autoSnapshot: $("autoSnapshot").checked,
         buttons: Object.fromEntries([...$("buttonSettings").querySelectorAll("input")].map((input) => [input.dataset.action, input.checked])),
         definitions: window.healthChecks.normalizeDefinitions(collectDefinitions()),
         thresholds: {
@@ -1439,6 +1723,7 @@ els.saveBtn.addEventListener("click", saveSettings);
 els.testBtn.addEventListener("click", testConnection);
 $("addApplicationBtn").addEventListener("click", () => addDefinitionRow("applications"));
 $("addTransactionBtn").addEventListener("click", () => addDefinitionRow("transactions"));
+$("cancelRefreshBtn").addEventListener("click", clearAutoRefresh);
 
 (async function init() {
   installButtonTooltips();
@@ -1448,6 +1733,7 @@ $("addTransactionBtn").addEventListener("click", () => addDefinitionRow("transac
   if (isConfigured()) {
     setStatus("unknown", "Configured");
     els.input.focus();
+    if (settings.autoSnapshot !== false) sendPrompt("Overall health", { id: "overall-health" });
   } else {
     openSettings();
   }
